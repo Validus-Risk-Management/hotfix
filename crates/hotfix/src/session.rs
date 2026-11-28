@@ -808,6 +808,7 @@ mod tests {
     struct TestStore {
         creation_time: DateTime<Utc>,
         fail_reset: Arc<AtomicBool>,
+        fail_add: Arc<AtomicBool>,
         reset_called: Arc<AtomicBool>,
         sender_seq: u64,
         target_seq: u64,
@@ -818,6 +819,7 @@ mod tests {
             Self {
                 creation_time,
                 fail_reset: Arc::new(AtomicBool::new(false)),
+                fail_add: Arc::new(AtomicBool::new(false)),
                 reset_called: Arc::new(AtomicBool::new(false)),
                 sender_seq: 1,
                 target_seq: 1,
@@ -828,6 +830,10 @@ mod tests {
             self.fail_reset.store(true, Ordering::SeqCst);
         }
 
+        fn set_fail_add(&self) {
+            self.fail_add.store(true, Ordering::SeqCst);
+        }
+
         fn was_reset_called(&self) -> bool {
             self.reset_called.load(Ordering::SeqCst)
         }
@@ -835,7 +841,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MessageStore for TestStore {
-        async fn add(&mut self, _sequence_number: u64, _message: &[u8]) -> StoreResult<()> {
+        async fn add(&mut self, sequence_number: u64, _message: &[u8]) -> StoreResult<()> {
+            if self.fail_add.load(Ordering::SeqCst) {
+                return Err(StoreError::PersistMessage {
+                    sequence_number,
+                    source: "simulated persist failure".into(),
+                });
+            }
             Ok(())
         }
 
@@ -1176,5 +1188,67 @@ mod tests {
             session.state.should_reconnect(),
             "Reconnect flag should be preserved"
         );
+    }
+    #[tokio::test]
+    async fn test_shutdown_disconnects_when_logout_cannot_be_persisted() {
+        let (sender, mut receiver) = mpsc::channel(10);
+        let state = SessionState::new_active(WriterRef::new(sender), 30);
+        let store = TestStore::new(Utc::now());
+        store.set_fail_add();
+        let mut session = create_test_session(SessionSchedule::NonStop, state, store);
+
+        session
+            .handle_admin_request(AdminRequest::InitiateGracefulShutdown { reconnect: false })
+            .await;
+
+        // the Logout was not sent, the connection was closed and the session stays down
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::transport::writer::WriterMessage::Disconnect)
+        ));
+        assert!(!session.state.is_connected());
+        assert!(!session.state.should_reconnect());
+    }
+
+    #[tokio::test]
+    async fn test_end_of_session_logout_failure_keeps_reconnect() {
+        let (sender, _receiver) = mpsc::channel(10);
+        let state = SessionState::new_active(WriterRef::new(sender), 30);
+        let store = TestStore::new(Utc::now());
+        store.set_fail_add();
+        let mut session = create_test_session(SessionSchedule::NonStop, state, store);
+
+        session
+            .handle_admin_request(AdminRequest::InitiateGracefulShutdown { reconnect: true })
+            .await;
+
+        assert!(!session.state.is_connected());
+        assert!(session.state.should_reconnect());
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_while_disconnected_stops_reconnecting() {
+        let state = SessionState::new_disconnected(true, "waiting to reconnect");
+        let store = TestStore::new(Utc::now());
+        let mut session = create_test_session(SessionSchedule::NonStop, state, store);
+
+        session
+            .handle_admin_request(AdminRequest::InitiateGracefulShutdown { reconnect: false })
+            .await;
+
+        assert!(!session.state.should_reconnect());
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_with_reconnect_while_disconnected_keeps_reconnecting() {
+        let state = SessionState::new_disconnected(true, "waiting to reconnect");
+        let store = TestStore::new(Utc::now());
+        let mut session = create_test_session(SessionSchedule::NonStop, state, store);
+
+        session
+            .handle_admin_request(AdminRequest::InitiateGracefulShutdown { reconnect: true })
+            .await;
+
+        assert!(session.state.should_reconnect());
     }
 }
