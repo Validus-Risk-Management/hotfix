@@ -54,9 +54,32 @@ use crate::store::MessageStore;
 use crate::transport::writer::WriterRef;
 use event::SessionEvent;
 use hotfix_message::parsed_message::{InvalidReason, ParsedMessage};
-use hotfix_message::session_fields::{MSG_SEQ_NUM, MSG_TYPE, SessionRejectReason, TEST_REQ_ID};
+use hotfix_message::session_fields::{
+    MSG_SEQ_NUM, MSG_TYPE, SessionRejectReason, TEST_REQ_ID, TEXT,
+};
 
 const SCHEDULE_CHECK_INTERVAL: u64 = 1;
+
+/// The reason reported to the application for a counterparty Logout without Text(58).
+const PEER_LOGOUT_REASON: &str = "peer has logged us out";
+
+/// The reason carried by an inbound Logout: its Text(58), or a generic reason when it
+/// has none. `None` when the message is not a Logout.
+fn peer_logout_reason(message: &Message) -> Option<String> {
+    let is_logout = message
+        .header()
+        .get::<&str>(MSG_TYPE)
+        .is_ok_and(|t| t == Logout::MSG_TYPE);
+    if !is_logout {
+        return None;
+    }
+    let reason = message
+        .get::<&str>(TEXT)
+        .ok()
+        .filter(|text| !text.is_empty())
+        .unwrap_or(PEER_LOGOUT_REASON);
+    Some(reason.to_string())
+}
 
 struct Session<A, S> {
     ctx: SessionCtx<A, S>,
@@ -216,10 +239,16 @@ where
     }
 
     async fn process_message(&mut self, message: Message) -> Result<(), SessionOperationError> {
+        let logout_reason = peer_logout_reason(&message);
         let message = match self.state.pre_process_inbound(message) {
             PreProcessDecision::Accept(msg) => msg,
             PreProcessDecision::Queued => return Ok(()),
             PreProcessDecision::Disconnect => {
+                // a Logout in answer to our Logon is the counterparty refusing it:
+                // the application learns why before we disconnect
+                if let Some(reason) = logout_reason {
+                    self.ctx.application.on_logout(&reason).await;
+                }
                 self.state.disconnect_writer().await;
                 return Ok(());
             }
@@ -257,7 +286,8 @@ where
                 self.on_sequence_reset(&message).await?;
             }
             Logout::MSG_TYPE => {
-                self.on_logout().await?;
+                let reason = logout_reason.as_deref().unwrap_or(PEER_LOGOUT_REASON);
+                self.on_logout(reason).await?;
             }
             Logon::MSG_TYPE => {
                 self.on_logon().await?;
@@ -366,17 +396,14 @@ where
         Ok(())
     }
 
-    async fn on_logout(&mut self) -> Result<(), SessionOperationError> {
+    async fn on_logout(&mut self, reason: &str) -> Result<(), SessionOperationError> {
         if self.state.is_logged_on() {
             self.state
                 .send_logout(&mut self.ctx, "Logout acknowledged")
                 .await?;
         }
 
-        self.ctx
-            .application
-            .on_logout("peer has logged us out")
-            .await;
+        self.ctx.application.on_logout(reason).await;
 
         self.state.disconnect_writer().await;
         let transition = self.state.on_peer_logout();

@@ -3,7 +3,7 @@ use hotfix::Application;
 use hotfix::application::{InboundDecision, OutboundDecision};
 use hotfix::session::Status;
 use hotfix_message::message::Message;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 type OutboundDecisionFn = Box<dyn Fn(&TestMessage) -> OutboundDecision + Send>;
 type InboundDecisionFn = Box<dyn Fn(&Message) -> InboundDecision + Send>;
@@ -12,6 +12,7 @@ pub struct FakeApplication {
     message_sender: tokio::sync::mpsc::UnboundedSender<Message>,
     outbound_decision_fn: Mutex<OutboundDecisionFn>,
     inbound_decision_fn: Mutex<InboundDecisionFn>,
+    logout_reasons: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeApplication {
@@ -22,6 +23,7 @@ impl FakeApplication {
             message_sender,
             outbound_decision_fn: Box::new(|_| OutboundDecision::Send),
             inbound_decision_fn: Box::new(|_| InboundDecision::Accept),
+            logout_reasons: Arc::default(),
         }
     }
 }
@@ -30,6 +32,7 @@ pub struct FakeApplicationBuilder {
     message_sender: tokio::sync::mpsc::UnboundedSender<Message>,
     outbound_decision_fn: OutboundDecisionFn,
     inbound_decision_fn: InboundDecisionFn,
+    logout_reasons: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeApplicationBuilder {
@@ -49,11 +52,18 @@ impl FakeApplicationBuilder {
         self
     }
 
+    /// Records the reason of every `on_logout` call into the given list.
+    pub fn logout_reasons(mut self, reasons: Arc<Mutex<Vec<String>>>) -> Self {
+        self.logout_reasons = reasons;
+        self
+    }
+
     pub fn build(self) -> FakeApplication {
         FakeApplication {
             message_sender: self.message_sender,
             outbound_decision_fn: Mutex::new(self.outbound_decision_fn),
             inbound_decision_fn: Mutex::new(self.inbound_decision_fn),
+            logout_reasons: self.logout_reasons,
         }
     }
 }
@@ -73,7 +83,9 @@ impl Application for FakeApplication {
         (decision_fn)(msg)
     }
 
-    async fn on_logout(&mut self, _reason: &str) {}
+    async fn on_logout(&mut self, reason: &str) {
+        self.logout_reasons.lock().unwrap().push(reason.to_string());
+    }
 
     async fn on_logon(&mut self) {}
 
