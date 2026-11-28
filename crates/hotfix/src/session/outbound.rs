@@ -61,7 +61,8 @@ pub async fn resend_messages<A, S: MessageStore>(
     debug!(number_of_messages = no, "number of messages");
 
     let mut reset_start: Option<u64> = None;
-    let mut sequence_number = 0;
+    // the next sequence number the counterparty is owed by this resend
+    let mut expected = begin;
 
     for msg in messages {
         let mut message = ctx
@@ -73,7 +74,13 @@ pub async fn resend_messages<A, S: MessageStore>(
                     "failed to build message for raw message: {msg:?}"
                 ))
             })?;
-        sequence_number = get_msg_seq_num(&message);
+        let sequence_number = get_msg_seq_num(&message);
+        // numbers the store did not return (never stored, or pruned) are gap-filled
+        // like admin messages, so the counterparty is never left waiting for them
+        if sequence_number > expected && reset_start.is_none() {
+            reset_start = Some(expected);
+        }
+        expected = sequence_number.saturating_add(1);
         let message_type: String = message
             .header()
             .get::<&str>(MSG_TYPE)
@@ -111,11 +118,17 @@ pub async fn resend_messages<A, S: MessageStore>(
         }
     }
 
-    if let Some(begin) = reset_start {
-        // the final reset if needed
-        let end = sequence_number;
-        log_skipped_admin_messages(begin, end);
-        send_sequence_reset(ctx, writer, begin, end).await?;
+    // the final gap fill covers trailing admin messages and any requested numbers the
+    // store did not return; its NewSeqNo is the number after the requested range
+    let trailing_gap_start = match reset_start {
+        Some(start) => Some(start),
+        None if expected <= end => Some(expected),
+        None => None,
+    };
+    if let Some(begin) = trailing_gap_start {
+        let new_seq_no = end.saturating_add(1);
+        log_skipped_admin_messages(begin, new_seq_no);
+        send_sequence_reset(ctx, writer, begin, new_seq_no).await?;
     }
 
     Ok(())
@@ -131,7 +144,11 @@ fn log_skipped_admin_messages(begin: u64, end: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::BusinessRejectReason;
+    use crate::message::business_reject::BusinessReject;
+    use crate::message::heartbeat::Heartbeat;
     use crate::session::test_utils::*;
+    use crate::transport::writer::WriterMessage;
     use tokio::sync::mpsc;
 
     #[tokio::test]
@@ -148,5 +165,84 @@ mod tests {
             matches!(result, Err(SessionOperationError::StoredMessageParse(_))),
             "expected StoredMessageParse error, got: {result:?}"
         );
+    }
+
+    fn stored(seq_num: u64, message: impl OutboundMessage) -> Vec<u8> {
+        generate_message("FIX.4.4", "SENDER", "TARGET", seq_num, message).unwrap()
+    }
+
+    fn app_message(seq_num: u64) -> Vec<u8> {
+        stored(
+            seq_num,
+            BusinessReject::new("D", BusinessRejectReason::Other),
+        )
+    }
+
+    /// What the counterparty received: `("4", seq, Some(new_seq_no))` for a gap fill,
+    /// `(msg_type, seq, None)` for a resent message.
+    fn received(receiver: &mut mpsc::Receiver<WriterMessage>) -> Vec<(String, u64, Option<u64>)> {
+        let mut out = vec![];
+        while let Ok(WriterMessage::SendMessage(raw)) = receiver.try_recv() {
+            let bytes = raw.as_bytes();
+            let msg_type = extract_msg_type(bytes).unwrap();
+            let seq_num = extract_field(bytes, 34).unwrap().parse().unwrap();
+            let new_seq_no = extract_field(bytes, 36).map(|v| v.parse().unwrap());
+            out.push((msg_type, seq_num, new_seq_no));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn resend_gap_fills_numbers_missing_from_the_store() {
+        let mut store = FakeMessageStore::new();
+        store.messages = vec![app_message(2), app_message(4)];
+        store.next_sender_seq = 6;
+        let mut ctx = create_test_ctx(store);
+        let (writer, mut receiver) = create_writer();
+
+        resend_messages(&mut ctx, &writer, 1, 5).await.unwrap();
+
+        assert_eq!(
+            received(&mut receiver),
+            vec![
+                ("4".to_string(), 1, Some(2)),
+                ("j".to_string(), 2, None),
+                ("4".to_string(), 3, Some(4)),
+                ("j".to_string(), 4, None),
+                ("4".to_string(), 5, Some(6)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resend_trailing_gap_fill_points_past_the_requested_range() {
+        let mut store = FakeMessageStore::new();
+        store.messages = vec![
+            app_message(1),
+            stored(2, Heartbeat::default()),
+            stored(3, Heartbeat::default()),
+        ];
+        store.next_sender_seq = 4;
+        let mut ctx = create_test_ctx(store);
+        let (writer, mut receiver) = create_writer();
+
+        resend_messages(&mut ctx, &writer, 1, 3).await.unwrap();
+
+        assert_eq!(
+            received(&mut receiver),
+            vec![("j".to_string(), 1, None), ("4".to_string(), 2, Some(4))]
+        );
+    }
+
+    #[tokio::test]
+    async fn resend_with_nothing_stored_gap_fills_the_whole_range() {
+        let mut store = FakeMessageStore::new();
+        store.next_sender_seq = 4;
+        let mut ctx = create_test_ctx(store);
+        let (writer, mut receiver) = create_writer();
+
+        resend_messages(&mut ctx, &writer, 1, 3).await.unwrap();
+
+        assert_eq!(received(&mut receiver), vec![("4".to_string(), 1, Some(4))]);
     }
 }
