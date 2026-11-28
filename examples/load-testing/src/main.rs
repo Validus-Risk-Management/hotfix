@@ -159,6 +159,7 @@ fn get_config() -> SessionConfig {
         sender_comp_id: "dummy-initiator".to_string(),
         target_comp_id: "dummy-acceptor".to_string(),
         data_dictionary_path: None,
+        data_dictionary: None,
         connection_host: "127.0.0.1".to_string(),
         connection_port: 9880,
         tls_config: None,

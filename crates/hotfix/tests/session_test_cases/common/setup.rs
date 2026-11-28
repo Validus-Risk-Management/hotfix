@@ -110,6 +110,7 @@ pub fn create_session_config() -> SessionConfig {
         sender_comp_id: OUR_COMP_ID.to_string(),
         target_comp_id: COUNTERPARTY_COMP_ID.to_string(),
         data_dictionary_path: None,
+        data_dictionary: None,
         connection_host: "".to_string(),
         connection_port: 0,
         tls_config: None,

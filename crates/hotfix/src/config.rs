@@ -7,9 +7,11 @@
 //! for more detail.
 use chrono::{NaiveTime, Weekday};
 use chrono_tz::Tz;
+use hotfix_message::dict::Dictionary;
 use serde::Deserialize;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 /// The configuration for multiple sessions.
 #[derive(Clone, Debug, Deserialize)]
@@ -79,6 +81,19 @@ pub struct SessionConfig {
 
     /// The path to the data dictionary to use.
     pub data_dictionary_path: Option<String>,
+
+    /// The data dictionary to use, passed as a value.
+    ///
+    /// This allows a dictionary to be built or extended in memory (for example a
+    /// standard dictionary plus a counterparty's custom fields) rather than read from
+    /// a file. When set, it takes precedence over `data_dictionary_path`. It cannot be
+    /// set from a configuration file.
+    ///
+    /// Sessions configured with the same `Arc` (and the same validation settings) share
+    /// one message parser, so running many sessions with one dictionary costs the
+    /// dictionary's memory once rather than once per session.
+    #[serde(skip)]
+    pub data_dictionary: Option<Arc<Dictionary>>,
 
     /// The host to connect to.
     ///
