@@ -1,8 +1,14 @@
 use crate::common::actions::when;
 use crate::common::assertions::{assert_msg_type, then};
-use crate::common::setup::{LOGOUT_TIMEOUT, given_an_active_session};
+use crate::common::fakes::FakeApplication;
+use crate::common::setup::{
+    LOGOUT_TIMEOUT, given_a_connected_session_with_app, given_an_active_session,
+    given_an_active_session_with_app,
+};
 use hotfix::message::logout::Logout;
+use hotfix::session::Status;
 use hotfix_message::fix44::MsgType;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Test a successful logout flow where we initiate the logout:
@@ -82,4 +88,81 @@ async fn test_logout_timeout_is_handled() {
 
     // then disconnection occurs
     then(&mut counterparty).gets_disconnected().await;
+}
+
+/// Test that the counterparty's Logout Text(58) reaches the application as the logout reason.
+#[tokio::test]
+async fn test_counterparty_logout_text_reaches_application() {
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let (message_tx, message_rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = FakeApplication::builder(message_tx)
+        .logout_reasons(reasons.clone())
+        .build();
+    let (_session, mut counterparty) = given_an_active_session_with_app(app, message_rx).await;
+
+    // when the counterparty logs us out with a reason
+    when(&mut counterparty)
+        .sends_message(Logout::with_reason("End of day".to_string()))
+        .await;
+
+    // then we acknowledge, disconnect and the application receives the counterparty's text
+    then(&mut counterparty)
+        .receives(|msg| assert_msg_type(msg, MsgType::Logout))
+        .await;
+    then(&mut counterparty).gets_disconnected().await;
+    assert_eq!(*reasons.lock().unwrap(), vec!["End of day".to_string()]);
+}
+
+/// Test that a Logout without Text(58) is reported with a generic reason.
+#[tokio::test]
+async fn test_counterparty_logout_without_text_reports_generic_reason() {
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let (message_tx, message_rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = FakeApplication::builder(message_tx)
+        .logout_reasons(reasons.clone())
+        .build();
+    let (_session, mut counterparty) = given_an_active_session_with_app(app, message_rx).await;
+
+    when(&mut counterparty)
+        .sends_message(Logout::default())
+        .await;
+
+    then(&mut counterparty)
+        .receives(|msg| assert_msg_type(msg, MsgType::Logout))
+        .await;
+    then(&mut counterparty).gets_disconnected().await;
+    assert_eq!(
+        *reasons.lock().unwrap(),
+        vec!["peer has logged us out".to_string()]
+    );
+}
+
+/// Test that a Logout refusing our Logon reaches the application with its Text(58)
+/// before the session disconnects.
+#[tokio::test]
+async fn test_logout_in_response_to_logon_reaches_application() {
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let (message_tx, message_rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = FakeApplication::builder(message_tx)
+        .logout_reasons(reasons.clone())
+        .build();
+    let (mut session, mut counterparty) = given_a_connected_session_with_app(app, message_rx).await;
+
+    then(&mut counterparty)
+        .receives(|msg| assert_msg_type(msg, MsgType::Logon))
+        .await;
+    then(&mut session)
+        .status_changes_to(Status::AwaitingLogon)
+        .await;
+
+    // the counterparty refuses our Logon
+    when(&mut counterparty)
+        .sends_message(Logout::with_reason("Invalid credentials".to_string()))
+        .await;
+
+    then(&mut counterparty).gets_disconnected().await;
+    assert_eq!(
+        *reasons.lock().unwrap(),
+        vec!["Invalid credentials".to_string()]
+    );
 }
