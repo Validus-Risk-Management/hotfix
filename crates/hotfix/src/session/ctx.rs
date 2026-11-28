@@ -2,10 +2,11 @@ use hotfix_message::MessageBuilder;
 use hotfix_message::message::Config as MessageConfig;
 use hotfix_store::MessageStore;
 
+use crate::Application;
 use crate::config::SessionConfig;
 use crate::message::OutboundMessage;
-use crate::message::generate_message;
 use crate::message::parser::RawFixMessage;
+use crate::message::{build_message, generate_message};
 use crate::session::error::InternalSendError;
 use crate::session::state::SessionState;
 use crate::store::StoreError;
@@ -53,6 +54,35 @@ pub(crate) struct PreparedMessage {
     pub raw: RawFixMessage,
 }
 
+impl<A: Application, S: MessageStore> SessionCtx<A, S> {
+    /// Prepares an outbound Logon, giving the application a chance to decorate it
+    /// (see [`Application::decorate_logon`]) before it is encoded and persisted.
+    pub async fn prepare_logon(
+        &mut self,
+        message: impl OutboundMessage,
+    ) -> Result<PreparedMessage, InternalSendError> {
+        let seq_num = self.store.next_sender_seq_number();
+        let mut logon = build_message(
+            &self.config.begin_string,
+            &self.config.sender_comp_id,
+            &self.config.target_comp_id,
+            seq_num,
+            message,
+        );
+        self.application
+            .decorate_logon(&mut logon)
+            .map_err(InternalSendError::LogonRefused)?;
+        let msg = logon.encode(&MessageConfig::default()).map_err(|e| {
+            InternalSendError::Persist(StoreError::PersistMessage {
+                sequence_number: seq_num,
+                source: e.into(),
+            })
+        })?;
+
+        self.persist_prepared(seq_num, msg).await
+    }
+}
+
 impl<A, S: MessageStore> SessionCtx<A, S> {
     pub async fn prepare_message(
         &mut self,
@@ -73,6 +103,14 @@ impl<A, S: MessageStore> SessionCtx<A, S> {
             })
         })?;
 
+        self.persist_prepared(seq_num, msg).await
+    }
+
+    async fn persist_prepared(
+        &mut self,
+        seq_num: u64,
+        msg: Vec<u8>,
+    ) -> Result<PreparedMessage, InternalSendError> {
         self.store
             .increment_sender_seq_number()
             .await

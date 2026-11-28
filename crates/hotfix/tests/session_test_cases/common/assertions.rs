@@ -91,6 +91,12 @@ impl Then<&mut FakeCounterparty<TestMessage>> {
             .assert_disconnected_with_timeout(DEFAULT_TIMEOUT)
             .await;
     }
+
+    pub async fn gets_disconnected_without_receiving_messages(self) {
+        self.target
+            .assert_disconnected_without_messages_with_timeout(DEFAULT_TIMEOUT)
+            .await;
+    }
 }
 
 pub fn assert_msg_type(msg: &Message, msg_type: MsgType) {

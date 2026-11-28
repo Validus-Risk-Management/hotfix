@@ -8,6 +8,7 @@ use hotfix::transport::FixConnection;
 use hotfix::transport::reader::ReaderRef;
 use hotfix::transport::writer::{WriterMessage, WriterRef};
 use hotfix_message::MessageBuilder;
+use hotfix_message::Part;
 use hotfix_message::dict::Dictionary;
 use hotfix_message::message::{Config as MessageConfig, Message};
 use hotfix_message::parsed_message::ParsedMessage;
@@ -238,6 +239,22 @@ where
         .is_err()
         {
             panic!("timeout expired before a disconnect occurred");
+        }
+    }
+
+    pub async fn assert_disconnected_without_messages_with_timeout(&mut self, timeout: Duration) {
+        match tokio::time::timeout(timeout, self.get_next()).await {
+            Ok(None) => {}
+            Ok(Some(message)) => {
+                let msg_type = message
+                    .header()
+                    .get::<&str>(hotfix_message::fix44::MSG_TYPE)
+                    .unwrap_or("unknown");
+                panic!("expected a disconnect, but received a message of type {msg_type}");
+            }
+            Err(_) => {
+                panic!("timeout expired before a disconnect occurred");
+            }
         }
     }
 

@@ -1,3 +1,4 @@
+use crate::application::LogonDecorationError;
 use crate::store::StoreError;
 use hotfix_message::error::EncodingError;
 use thiserror::Error;
@@ -47,6 +48,9 @@ pub enum SendError {
     #[error("session terminated by application")]
     SessionTerminated,
 
+    #[error("logon refused by the application")]
+    LogonRefused(#[source] LogonDecorationError),
+
     /// The session task is no longer running.
     #[error("session is no longer available")]
     SessionGone,
@@ -75,6 +79,9 @@ pub(crate) enum InternalSendError {
 
     #[error("failed to update sequence number")]
     SequenceNumber(#[source] StoreError),
+
+    #[error("logon refused by the application")]
+    LogonRefused(#[source] LogonDecorationError),
 }
 
 impl From<InternalSendError> for SendError {
@@ -82,6 +89,7 @@ impl From<InternalSendError> for SendError {
         match err {
             InternalSendError::Persist(e) => SendError::Persist(e),
             InternalSendError::SequenceNumber(e) => SendError::SequenceNumber(e),
+            InternalSendError::LogonRefused(e) => SendError::LogonRefused(e),
         }
     }
 }

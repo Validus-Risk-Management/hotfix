@@ -98,6 +98,24 @@ pub fn generate_message(
     msg_seq_num: u64,
     message: impl OutboundMessage,
 ) -> Result<Vec<u8>, EncodeError> {
+    build_message(
+        begin_string,
+        sender_comp_id,
+        target_comp_id,
+        msg_seq_num,
+        message,
+    )
+    .encode(&Config::default())
+}
+
+/// Builds an outbound message with its standard header fields set, without encoding it.
+pub(crate) fn build_message(
+    begin_string: &str,
+    sender_comp_id: &str,
+    target_comp_id: &str,
+    msg_seq_num: u64,
+    message: impl OutboundMessage,
+) -> Message {
     let mut msg = Message::new(begin_string, message.message_type());
     msg.set(SENDER_COMP_ID, sender_comp_id);
     msg.set(TARGET_COMP_ID, target_comp_id.as_bytes());
@@ -106,5 +124,5 @@ pub fn generate_message(
 
     message.write(&mut msg);
 
-    msg.encode(&Config::default())
+    msg
 }
