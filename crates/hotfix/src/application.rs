@@ -24,7 +24,29 @@ pub trait Application: Send + Sync + 'static {
     /// This is invoked after every state transition, providing the previous
     /// and new status. The default implementation does nothing.
     async fn on_state_change(&self, from: &Status, to: &Status);
+
+    /// Called for every outbound Logon before it is encoded, persisted and sent.
+    ///
+    /// By the time this runs, the standard header fields (MsgSeqNum(34), SenderCompID(49),
+    /// SendingTime(52), TargetCompID(56)) and the Logon's own fields are set, so a
+    /// counterparty that authenticates in the Logon can be served here: for example by
+    /// adding Username(553) and Password(554), or a signature over the header fields in
+    /// RawDataLength(95)/RawData(96).
+    ///
+    /// Returning an error refuses the Logon: nothing is persisted or sent, so a Logon that
+    /// cannot be authenticated is never sent without its credentials. The session then
+    /// behaves as if the counterparty never answered (logon timeout, then reconnect).
+    ///
+    /// The default implementation leaves the Logon unchanged.
+    fn decorate_logon(&self, _logon: &mut Message) -> Result<(), LogonDecorationError> {
+        Ok(())
+    }
 }
+
+/// The application refused to decorate an outbound Logon, so it was not sent.
+#[derive(Debug, thiserror::Error)]
+#[error("logon refused by the application: {0}")]
+pub struct LogonDecorationError(pub String);
 
 /// Standard FIX Business Reject Reason values (tag 380).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

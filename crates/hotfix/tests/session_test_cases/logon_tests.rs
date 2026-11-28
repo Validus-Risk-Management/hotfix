@@ -1,14 +1,18 @@
 use crate::common::actions::when;
 use crate::common::assertions::{assert_msg_type, then};
 use crate::common::cleanup::finally;
+use crate::common::fakes::FakeApplication;
 use crate::common::setup::{
-    LOGON_TIMEOUT, given_a_connected_session, given_a_connected_session_with_store,
+    LOGON_TIMEOUT, given_a_connected_session, given_a_connected_session_with_app,
+    given_a_connected_session_with_store,
 };
 use crate::common::test_messages::TestMessage;
+use hotfix::application::LogonDecorationError;
 use hotfix::session::Status;
 use hotfix::store::MessageStore;
 use hotfix::store::in_memory::InMemoryMessageStore;
-use hotfix_message::fix44::MsgType;
+use hotfix_message::Part;
+use hotfix_message::fix44::{MSG_SEQ_NUM, MsgType, PASSWORD};
 use std::time::Duration;
 
 /// Tests successful FIX session establishment via logon message exchange.
@@ -152,4 +156,58 @@ async fn test_logon_timeout() {
     when(Duration::from_secs(LOGON_TIMEOUT)).elapses().await;
 
     then(&mut counterparty).gets_disconnected().await;
+}
+
+/// Tests that the application can decorate the outbound Logon, for example to add
+/// credentials derived from the header fields, before it is sent.
+#[tokio::test]
+async fn test_logon_is_decorated_by_application() {
+    let (message_tx, message_rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = FakeApplication::builder(message_tx)
+        .logon_decorator_fn(|logon| {
+            // the header is already populated when the decorator runs
+            let seq_num: u64 = logon.header().get(MSG_SEQ_NUM).unwrap();
+            logon.set(PASSWORD, format!("secret-{seq_num}").as_str());
+            Ok(())
+        })
+        .build();
+    let (mut session, mut counterparty) = given_a_connected_session_with_app(app, message_rx).await;
+
+    // the Logon carries the field added by the application
+    then(&mut counterparty)
+        .receives(|msg| {
+            assert_msg_type(msg, MsgType::Logon);
+            assert_eq!(msg.get::<&str>(PASSWORD).unwrap(), "secret-1");
+        })
+        .await;
+
+    when(&mut counterparty).sends_logon().await;
+    then(&mut session).status_changes_to(Status::Active).await;
+
+    finally(&session, &mut counterparty).disconnect().await;
+}
+
+/// Tests that a Logon the application refuses to decorate is neither persisted nor sent,
+/// and that the session disconnects once the logon timeout expires.
+#[tokio::test(start_paused = true)]
+async fn test_logon_refused_by_application_is_not_sent() {
+    let (message_tx, message_rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = FakeApplication::builder(message_tx)
+        .logon_decorator_fn(|_| Err(LogonDecorationError("credentials unavailable".into())))
+        .build();
+    let (mut session, mut counterparty) = given_a_connected_session_with_app(app, message_rx).await;
+
+    then(&mut session)
+        .status_changes_to(Status::AwaitingLogon)
+        .await;
+
+    // no sequence number was consumed by the refused Logon
+    let info = session.session_handle().get_session_info().await.unwrap();
+    assert_eq!(info.next_sender_seq_number, 1);
+
+    // enough time elapses for the logon to time out, and nothing was ever sent
+    when(Duration::from_secs(LOGON_TIMEOUT)).elapses().await;
+    then(&mut counterparty)
+        .gets_disconnected_without_receiving_messages()
+        .await;
 }

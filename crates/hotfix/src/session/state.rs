@@ -143,7 +143,11 @@ impl SessionState {
         S: MessageStore,
     {
         let message_type = message.message_type().to_string();
-        let prepared = ctx.prepare_message(message).await?;
+        let prepared = if message_type == Logon::MSG_TYPE {
+            ctx.prepare_logon(message).await?
+        } else {
+            ctx.prepare_message(message).await?
+        };
         let raw = prepared.raw;
 
         match self {
