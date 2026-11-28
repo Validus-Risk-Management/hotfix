@@ -250,6 +250,7 @@ mod tests {
             sender_comp_id: "SENDER".to_string(),
             target_comp_id: "TARGET".to_string(),
             data_dictionary_path: None,
+            data_dictionary: None,
             connection_host: "localhost".to_string(),
             connection_port: 9999,
             tls_config: None,

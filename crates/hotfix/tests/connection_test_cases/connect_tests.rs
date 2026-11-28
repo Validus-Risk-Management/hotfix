@@ -17,6 +17,7 @@ fn create_session_config(host: &str, port: u16, tls_config: Option<TlsConfig>) -
         sender_comp_id: "TEST_SENDER".to_string(),
         target_comp_id: "TEST_TARGET".to_string(),
         data_dictionary_path: None,
+        data_dictionary: None,
         connection_host: host.to_string(),
         connection_port: port,
         tls_config,

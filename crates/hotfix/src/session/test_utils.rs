@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use hotfix_message::MessageBuilder;
 use hotfix_message::dict::Dictionary;
 use hotfix_message::message::Config as MessageConfig;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 #[derive(Clone)]
@@ -75,13 +76,14 @@ pub(crate) fn create_writer() -> (WriterRef, mpsc::Receiver<WriterMessage>) {
 pub(crate) fn create_test_ctx(store: FakeMessageStore) -> SessionCtx<(), FakeMessageStore> {
     let message_config = MessageConfig::default();
     let dictionary = Dictionary::fix44();
-    let message_builder = MessageBuilder::new(dictionary, message_config).unwrap();
+    let message_builder = Arc::new(MessageBuilder::new(dictionary, message_config).unwrap());
     SessionCtx {
         config: SessionConfig {
             begin_string: "FIX.4.4".to_string(),
             sender_comp_id: "SENDER".to_string(),
             target_comp_id: "TARGET".to_string(),
             data_dictionary_path: None,
+            data_dictionary: None,
             connection_host: "localhost".to_string(),
             connection_port: 9876,
             tls_config: None,

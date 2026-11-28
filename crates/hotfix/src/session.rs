@@ -16,6 +16,7 @@ use hotfix_message::dict::Dictionary;
 use hotfix_message::message::{Config as MessageConfig, Message};
 use hotfix_message::{MessageBuilder, Part};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
 use tokio::select;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant, Sleep, sleep, sleep_until};
@@ -58,6 +59,51 @@ use hotfix_message::session_fields::{MSG_SEQ_NUM, MSG_TYPE, SessionRejectReason,
 
 const SCHEDULE_CHECK_INTERVAL: u64 = 1;
 
+/// A message builder shared by every live session built from the same dictionary value.
+type SharedBuilder = (Weak<Dictionary>, bool, Weak<MessageBuilder>);
+static SHARED_MESSAGE_BUILDERS: Mutex<Vec<SharedBuilder>> = Mutex::new(Vec::new());
+
+/// Returns the message builder for a dictionary passed as a value.
+///
+/// Sessions given the same `Arc<Dictionary>` and the same user-defined field validation
+/// share one builder, which holds its own copy of the dictionary. Entries are held weakly,
+/// so a builder is dropped with the last session using it.
+fn shared_message_builder(
+    dictionary: &Arc<Dictionary>,
+    validate_user_defined_fields: bool,
+    message_config: MessageConfig,
+) -> Result<Arc<MessageBuilder>, SessionCreationError> {
+    let mut shared = SHARED_MESSAGE_BUILDERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    shared.retain(|(dict, _, builder)| dict.strong_count() > 0 && builder.strong_count() > 0);
+
+    let existing = shared.iter().find_map(|(dict, validate, builder)| {
+        let same_dictionary = dict
+            .upgrade()
+            .is_some_and(|dict| Arc::ptr_eq(&dict, dictionary));
+        if same_dictionary && *validate == validate_user_defined_fields {
+            builder.upgrade()
+        } else {
+            None
+        }
+    });
+    if let Some(builder) = existing {
+        return Ok(builder);
+    }
+
+    let builder = Arc::new(MessageBuilder::new(
+        dictionary.as_ref().clone(),
+        message_config,
+    )?);
+    shared.push((
+        Arc::downgrade(dictionary),
+        validate_user_defined_fields,
+        Arc::downgrade(&builder),
+    ));
+    Ok(builder)
+}
+
 struct Session<A, S> {
     ctx: SessionCtx<A, S>,
     schedule: SessionSchedule,
@@ -78,10 +124,19 @@ where
     ) -> Result<Session<App, Store>, SessionCreationError> {
         let schedule_check_timer = sleep(Duration::from_secs(SCHEDULE_CHECK_INTERVAL));
 
-        let dictionary = Self::get_data_dictionary(&config)?;
         let message_config = MessageConfig::default()
             .validate_user_defined_fields(config.validation.validate_user_defined_fields);
-        let message_builder = MessageBuilder::new(dictionary, message_config)?;
+        let message_builder = match &config.data_dictionary {
+            Some(dictionary) => shared_message_builder(
+                dictionary,
+                config.validation.validate_user_defined_fields,
+                message_config,
+            )?,
+            None => Arc::new(MessageBuilder::new(
+                Self::get_data_dictionary(&config)?,
+                message_config,
+            )?),
+        };
         let schedule = config.schedule.as_ref().try_into()?;
         let ctx = SessionCtx {
             config,
@@ -921,6 +976,7 @@ mod tests {
             sender_comp_id: "SENDER".to_string(),
             target_comp_id: "TARGET".to_string(),
             data_dictionary_path: None,
+            data_dictionary: None,
             connection_host: "localhost".to_string(),
             connection_port: 9876,
             tls_config: None,
@@ -942,7 +998,7 @@ mod tests {
         let config = create_test_config();
         let message_config = MessageConfig::default();
         let dictionary = Dictionary::fix44();
-        let message_builder = MessageBuilder::new(dictionary, message_config).unwrap();
+        let message_builder = Arc::new(MessageBuilder::new(dictionary, message_config).unwrap());
         let ctx = SessionCtx {
             config,
             store,
@@ -1176,5 +1232,44 @@ mod tests {
             session.state.should_reconnect(),
             "Reconnect flag should be preserved"
         );
+    }
+
+    #[test]
+    fn test_sessions_with_the_same_dictionary_value_share_a_message_builder() {
+        let dictionary = Arc::new(Dictionary::fix44());
+        let config = MessageConfig::default();
+
+        let first = shared_message_builder(&dictionary, true, config).unwrap();
+        let second = shared_message_builder(&dictionary, true, config).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // a different validation setting gets its own builder
+        let unvalidated = shared_message_builder(
+            &dictionary,
+            false,
+            config.validate_user_defined_fields(false),
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&first, &unvalidated));
+
+        // an equal dictionary in a different Arc gets its own builder
+        let other_dictionary = Arc::new(Dictionary::fix44());
+        let other = shared_message_builder(&other_dictionary, true, config).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    #[test]
+    fn test_shared_message_builder_is_dropped_with_its_last_session() {
+        let dictionary = Arc::new(Dictionary::fix44());
+        let config = MessageConfig::default();
+
+        let builder = shared_message_builder(&dictionary, true, config).unwrap();
+        let weak = Arc::downgrade(&builder);
+        drop(builder);
+        assert!(weak.upgrade().is_none());
+
+        // a later session builds a fresh one
+        let rebuilt = shared_message_builder(&dictionary, true, config).unwrap();
+        assert_eq!(Arc::strong_count(&rebuilt), 1);
     }
 }

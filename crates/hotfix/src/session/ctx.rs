@@ -44,7 +44,7 @@ pub(crate) struct SessionCtx<A, S> {
     pub config: SessionConfig,
     pub store: S,
     pub application: A,
-    pub message_builder: MessageBuilder,
+    pub message_builder: std::sync::Arc<MessageBuilder>,
     pub message_config: MessageConfig,
 }
 
