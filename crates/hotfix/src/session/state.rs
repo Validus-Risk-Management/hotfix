@@ -283,6 +283,14 @@ impl SessionState {
     /// The session waits for a configurable timeout period for the counterparty to
     /// respond with a `Logout` message. If no response is received within the timeout
     /// period, it disconnects the counterparty.
+    ///
+    /// The shutdown does not depend on the message store: if the `Logout` cannot be
+    /// persisted (and therefore is not sent), the connection is closed straight away and
+    /// the session moves to `Disconnected` with the requested `reconnect` flag.
+    ///
+    /// When the session has no connection (for example between reconnect attempts), a
+    /// request without reconnect moves it to `Disconnected { reconnect: false }`, so the
+    /// connection loop stops instead of dialling again.
     pub async fn initiate_graceful_logout<A, S>(
         &mut self,
         ctx: &mut SessionCtx<A, S>,
@@ -297,11 +305,26 @@ impl SessionState {
             Duration::from_secs(ctx.config.logout_timeout),
             reconnect,
         );
-        if matches!(result, TransitionResult::TransitionTo(_)) {
-            self.send_logout(ctx, reason).await?;
+        match result {
+            TransitionResult::TransitionTo(_) => {
+                if let Err(err) = self.send_logout(ctx, reason).await {
+                    warn!(err = ?err, "logout could not be sent, disconnecting without it");
+                    self.disconnect_writer().await;
+                    return Ok(TransitionResult::TransitionTo(
+                        SessionState::new_disconnected(reconnect, "logout could not be sent"),
+                    ));
+                }
+                Ok(result)
+            }
+            TransitionResult::Stay
+                if !reconnect && self.get_writer().is_none() && self.should_reconnect() =>
+            {
+                Ok(TransitionResult::TransitionTo(
+                    SessionState::new_disconnected(false, reason),
+                ))
+            }
+            TransitionResult::Stay => Ok(result),
         }
-
-        Ok(result)
     }
 
     /// Sends a logout message and immediately disconnects the counterparty.
