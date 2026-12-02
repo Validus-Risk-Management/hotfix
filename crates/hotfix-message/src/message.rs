@@ -102,6 +102,14 @@ impl Part for Message {
         self.body.get_field_map_mut()
     }
 
+    fn get_raw(&self, field: &HardCodedFixFieldDefinition) -> Option<&[u8]> {
+        match field.location {
+            FieldLocation::Header => self.header.get_raw(field),
+            FieldLocation::Body => self.body.get_raw(field),
+            FieldLocation::Trailer => self.trailer.get_raw(field),
+        }
+    }
+
     fn set<'a, V>(&'a mut self, field_definition: &HardCodedFixFieldDefinition, value: V)
     where
         V: FieldType<'a>,
@@ -142,5 +150,26 @@ impl Default for Config {
             separator: SOH,
             validate_user_defined_fields: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fix44;
+    use crate::session_fields::{MSG_SEQ_NUM, SENDER_COMP_ID};
+
+    #[test]
+    fn get_reads_from_the_part_that_set_wrote_to() {
+        let mut msg = Message::new("FIX.4.4", "0");
+        msg.set(SENDER_COMP_ID, "SENDER");
+        msg.set(MSG_SEQ_NUM, 7u64);
+        msg.set(fix44::TEXT, "hello");
+        msg.set(CHECK_SUM, "123");
+
+        assert_eq!(msg.get::<&str>(SENDER_COMP_ID).unwrap(), "SENDER");
+        assert_eq!(msg.get::<&str>(fix44::TEXT).unwrap(), "hello");
+        assert_eq!(msg.get::<&str>(CHECK_SUM).unwrap(), "123");
+        assert_eq!(msg.get_raw(BEGIN_STRING), Some(b"FIX.4.4".as_slice()));
     }
 }
