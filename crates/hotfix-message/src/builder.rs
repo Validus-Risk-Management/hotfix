@@ -460,7 +460,10 @@ impl<'a> Parser<'a> {
 fn tag_from_bytes(bytes: &[u8]) -> Option<TagU32> {
     let mut tag = 0u32;
     for byte in bytes.iter().copied() {
-        tag = tag * 10 + (byte as u32 - b'0' as u32);
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        tag = tag.checked_mul(10)?.checked_add((byte - b'0') as u32)?;
     }
 
     TagU32::new(tag)
@@ -646,6 +649,16 @@ mod tests {
     use hotfix_dictionary::{Dictionary, IsFieldDefinition, TagU32};
 
     const CONFIG: Config = Config::with_separator(b'|');
+
+    #[test]
+    fn test_tag_from_bytes_validates_input() {
+        use super::tag_from_bytes;
+        assert_eq!(tag_from_bytes(b"35").map(|t| t.get()), Some(35));
+        assert!(tag_from_bytes(b"3a").is_none());
+        assert!(tag_from_bytes(b"-5").is_none());
+        assert!(tag_from_bytes(b"").is_none());
+        assert!(tag_from_bytes(b"99999999999").is_none());
+    }
 
     #[test]
     fn test_specification_top_level_fields() {
